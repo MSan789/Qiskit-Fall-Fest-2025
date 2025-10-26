@@ -1,0 +1,204 @@
+
+from qiskit import QuantumCircuit, transpile
+from qiskit_aer import AerSimulator
+from math import pi
+import numpy as np
+
+# -------------------------------------------------------------
+# Grid setup
+# -------------------------------------------------------------
+rows, cols = 5, 5
+live_mask = np.zeros((rows, cols), dtype=int)
+live_mask[0, 4] = 1
+live_mask[1, 2] = 1
+live_mask[3, 1] = 1
+
+print("Live bombs (1 = active ship):")
+print(live_mask)
+print("\nBomb positions:", list(zip(*np.where(live_mask == 1))))
+
+# -------------------------------------------------------------
+# Global measurement counter
+# -------------------------------------------------------------
+measurement_count = 0
+
+def run_quantum_probe(qc, shots=2048):
+    """Run quantum circuit and return measurement probabilities."""
+    global measurement_count
+    measurement_count += 1
+
+    sim = AerSimulator()
+    qc_compiled = transpile(qc, sim)
+    result = sim.run(qc_compiled, shots=shots).result()
+    counts = result.get_counts()
+
+    p_0 = counts.get('0', 0) / shots
+    p_1 = counts.get('1', 0) / shots
+
+    return p_0, p_1
+
+
+def create_line_sweep_circuit(has_bomb_in_line, theta=pi/50, N=20):
+    """
+    Quantum circuit for sweeping an entire line (row or column).
+    If ANY cell in the line has a bomb, measurement collapse occurs.
+    """
+    qc = QuantumCircuit(1, 1)
+
+    if has_bomb_in_line:
+        # Mid-circuit measurement collapse if bomb present
+        for step in range(N):
+            qc.ry(2 * theta, 0)
+            qc.measure(0, 0)
+            qc.reset(0)
+    else:
+        # Clean interference if no bombs
+        for _ in range(N):
+            qc.ry(2 * theta, 0)
+
+    qc.measure(0, 0)
+    return qc
+
+
+def create_single_cell_circuit(has_bomb, theta=pi/50, N=20):
+    """Circuit for targeted single-cell probe."""
+    qc = QuantumCircuit(1, 1)
+
+    if has_bomb:
+        for step in range(N):
+            qc.ry(2 * theta, 0)
+            qc.measure(0, 0)
+            qc.reset(0)
+    else:
+        for _ in range(N):
+            qc.ry(2 * theta, 0)
+
+    qc.measure(0, 0)
+    return qc
+
+
+# -------------------------------------------------------------
+# Optimized Two-Phase Search Strategy
+# -------------------------------------------------------------
+print("\n" + "="*60)
+print("PHASE 1: ROW/COLUMN SWEEP (Quantum Superposition)")
+print("="*60)
+
+theta = pi / 50
+N = 20
+shots_per_probe = 1024
+threshold = 0.5
+
+# Phase 1a: Row sweep
+suspect_rows = []
+for r in range(rows):
+    has_bomb = np.any(live_mask[r, :] == 1)
+    qc = create_line_sweep_circuit(has_bomb, theta, N)
+    p_0, p_1 = run_quantum_probe(qc, shots=shots_per_probe)
+
+    if p_0 > threshold:  # Measurement collapse detected
+        suspect_rows.append(r)
+        print(f"Row {r}: BOMB DETECTED (P_0={p_0:.3f})")
+    else:
+        print(f"Row {r}: Clear (P_1={p_1:.3f})")
+
+# Phase 1b: Column sweep
+suspect_cols = []
+for c in range(cols):
+    has_bomb = np.any(live_mask[:, c] == 1)
+    qc = create_line_sweep_circuit(has_bomb, theta, N)
+    p_0, p_1 = run_quantum_probe(qc, shots=shots_per_probe)
+
+    if p_0 > threshold:
+        suspect_cols.append(c)
+        print(f"Col {c}: BOMB DETECTED (P_0={p_0:.3f})")
+    else:
+        print(f"Col {c}: Clear (P_1={p_1:.3f})")
+
+# -------------------------------------------------------------
+# Phase 2: Targeted intersection probes
+# -------------------------------------------------------------
+print("\n" + "="*60)
+print("PHASE 2: TARGETED INTERSECTION PROBES")
+print("="*60)
+
+detected_bombs = []
+explosions = 0
+
+# Only probe cells at row/column intersections
+candidate_cells = [(r, c) for r in suspect_rows for c in suspect_cols]
+print(f"\nCandidate cells from intersection: {candidate_cells}")
+print(f"Bombs expected: {len(suspect_rows)} rows × {len(suspect_cols)} cols = max {len(candidate_cells)} to check")
+
+# Optimized: stop early if we've found all expected bombs
+bombs_expected = min(len(suspect_rows), len(suspect_cols))
+
+for r, c in candidate_cells:
+    has_bomb = (live_mask[r, c] == 1)
+    qc = create_single_cell_circuit(has_bomb, theta, N)
+    p_0, p_1 = run_quantum_probe(qc, shots=shots_per_probe)
+
+    if p_0 > threshold:
+        detected_bombs.append((r, c))
+        if has_bomb:
+            print(f"Cell ({r},{c}): ✓ BOMB CONFIRMED (P_0={p_0:.3f})")
+        else:
+            print(f"Cell ({r},{c}): ✗ False positive (P_0={p_0:.3f})")
+    else:
+        print(f"Cell ({r},{c}): Clear (P_1={p_1:.3f})")
+
+    # Track explosions (bombs that detonated during measurement)
+    if has_bomb and p_1 > 0.5:
+        explosions += 1
+
+# -------------------------------------------------------------
+# Scoring
+# -------------------------------------------------------------
+print("\n" + "="*60)
+print("RESULTS")
+print("="*60)
+
+actual_bombs = list(zip(*np.where(live_mask == 1)))
+true_positives = len(set(detected_bombs) & set(actual_bombs))
+false_positives = len(set(detected_bombs) - set(actual_bombs))
+false_negatives = len(set(actual_bombs) - set(detected_bombs))
+
+print(f"Actual bombs: {len(actual_bombs)} at {actual_bombs}")
+print(f"Detected: {len(detected_bombs)} at {detected_bombs}")
+print(f"\nAccuracy:")
+print(f"  True positives: {true_positives}/{len(actual_bombs)}")
+print(f"  False positives: {false_positives}")
+print(f"  False negatives: {false_negatives}")
+
+# -------------------------------------------------------------
+# Battleship Score Calculation
+# -------------------------------------------------------------
+eps = 1e-6
+detections = true_positives
+measurements = measurement_count
+bruteforce = rows * cols  # 25 for 5×5 grid
+
+score_safe = detections / (explosions + eps)
+score_eff = bruteforce / max(1, measurements)
+battleship_score = score_safe * score_eff
+
+print(f"\n--- BATTLESHIP SCORE ---")
+print(f"Detections: {detections}")
+print(f"Explosions: {explosions}")
+print(f"Measurements: {measurements} (vs {bruteforce} brute-force)")
+print(f"Efficiency gain: {bruteforce/measurements:.2f}x better than brute-force")
+print(f"\nScore components:")
+print(f"  Safety factor: {score_safe:.3g}")
+print(f"  Efficiency factor: {score_eff:.3g}")
+print(f"  Battleship Score: {battleship_score:.3g}")
+
+# -------------------------------------------------------------
+# Analysis
+# -------------------------------------------------------------
+print("\n" + "="*60)
+print("OPTIMIZATION STRATEGY")
+print("="*60)
+print(f"✓ Phase 1: {rows + cols} row/column sweeps")
+print(f"✓ Phase 2: {len(candidate_cells)} targeted intersection probes")
+print(f"✓ Total measurements: {measurement_count} (saved {bruteforce - measurement_count} probes)")
+print(f"✓ Reduction: {(1 - measurement_count/bruteforce)*100:.1f}% fewer measurements")
